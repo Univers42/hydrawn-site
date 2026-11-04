@@ -1,0 +1,93 @@
+# Publishes the hydrawn board that osionos frames to the Cloudflare Pages project
+# hydrawn-app (https://<alias>.hydrawn-app.pages.dev). It lives here, not in hydrawn,
+# because this repo holds the Cloudflare credentials.
+#
+# The build is hydrawn's own: the engine WASM exactly as hydrawn CI builds it, the build
+# stage of docker/osionos.Dockerfile, then scripts/osionos-pages.sh lays out the upload.
+# Each alias bakes in ONE framing parent (the token handshake and frame-ancestors trust it
+# alone), so the parent and the API are fixed per alias here, never typed in.
+name: Board
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: hydrawn branch, tag or commit to build
+        default: main
+      alias:
+        description: Pages alias, one per framing osionos
+        type: choice
+        options: [osionos]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: board-${{ inputs.alias }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      REF: ${{ inputs.ref }}
+      ALIAS: ${{ inputs.alias }}
+    steps:
+      - name: Resolve the alias
+        run: |
+          case "$REF" in *[!A-Za-z0-9._/-]*|"") echo "ref '$REF' is not a git ref name" >&2; exit 1 ;; esac
+          case "$ALIAS" in
+            osionos) parent=https://baas.tail10f2ea.ts.net:8443 ;;
+            *) echo "unknown alias $ALIAS" >&2; exit 1 ;;
+          esac
+          {
+            echo "PARENT_ORIGIN=$parent"
+            echo "API_URL=https://$ALIAS.hydrawn-app.pages.dev/api/whiteboard"
+          } >>"$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Univers42/hydrawn
+          ref: ${{ inputs.ref }}
+          submodules: true
+          persist-credentials: false
+
+      - name: Install Rust with the wasm target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli
+        run: |
+          # The same pin as hydrawn CI; wasm-build.sh fails loudly on a drift.
+          version=0.2.128
+          curl -sSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin --strip-components=1
+          sudo chmod +x /usr/local/bin/wasm-bindgen
+
+      - name: Build engine/pkg
+        run: ENGINE_DIR=engine bash scripts/wasm-build.sh
+
+      - name: Build the board
+        run: |
+          docker build -f docker/osionos.Dockerfile --target build -t board-build \
+            --build-arg HYDRAWN_PARENT_ORIGIN="$PARENT_ORIGIN" \
+            --build-arg HYDRAWN_API_URL="$API_URL" \
+            --build-arg BUILD_APP_SHA="$(git rev-parse --short=12 HEAD)" \
+            --build-arg BUILD_ENGINE_SHA="$(git -C engine rev-parse --short=12 HEAD)" .
+          id=$(docker create board-build)
+          docker cp "$id:/app/apps/web/build" build
+          docker cp "$id:/app/csp.txt" csp.txt
+          docker rm "$id"
+          bash scripts/osionos-pages.sh build csp.txt pages
+          grep -q "frame-ancestors $PARENT_ORIGIN" pages/public/_headers
+
+      - name: Deploy
+        working-directory: pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        # The same wrangler as release.yml. Run from pages/ so it picks up pages/functions.
+        run: npx -y wrangler@4.149.0 pages deploy public --project-name hydrawn-app --branch "$ALIAS" --commit-dirty=true
