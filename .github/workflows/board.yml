@@ -3,7 +3,8 @@
 # because this repo holds the Cloudflare credentials.
 #
 # The build is hydrawn's own: the engine WASM exactly as hydrawn CI builds it, the build
-# stage of docker/osionos.Dockerfile, then scripts/osionos-pages.sh lays out the upload.
+# stage of docker/osionos.Dockerfile, then scripts/osionos-pages.sh lays out the upload
+# (the CSP rides in its functions/_middleware.js: Pages drops a _headers line over 2,000).
 # Each alias bakes in ONE framing parent (the token handshake and frame-ancestors trust it
 # alone), so the parent and the API are fixed per alias here, never typed in.
 name: Board
@@ -81,7 +82,7 @@ jobs:
           docker cp "$id:/app/csp.txt" csp.txt
           docker rm "$id"
           bash scripts/osionos-pages.sh build csp.txt pages
-          grep -q "frame-ancestors $PARENT_ORIGIN" pages/public/_headers
+          grep -q "frame-ancestors $PARENT_ORIGIN" pages/functions/_middleware.js
 
       - name: Deploy
         working-directory: pages
